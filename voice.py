@@ -2,8 +2,10 @@
 
 import json
 import queue
+import re
 import time
 from pathlib import Path
+from threading import Event
 
 from assistant import AssistantError
 
@@ -12,12 +14,20 @@ MODEL_NAME = "vosk-model-small-es-0.42"
 MODEL_DIRECTORY = Path(__file__).resolve().parent / "modelos" / MODEL_NAME
 
 
+def wake_command(text: str) -> str | None:
+    """Devuelve la orden después de la frase de activación, si está presente."""
+    match = re.match(r"hola[,\s]+[aá]le(?:x|ks)\b[\s,.!?:]*", text.strip(), re.IGNORECASE)
+    if match:
+        return match.string[match.end():]
+    return None
+
+
 class Voice:
     def __init__(self):
         self.model = None
         self.speaker = None
 
-    def listen(self) -> str:
+    def wait_for_command(self, stop: Event, on_wake) -> str | None:
         if not (MODEL_DIRECTORY / "am" / "final.mdl").is_file():
             raise AssistantError("Ejecuta Instalar.cmd para descargar el modelo de voz en español.")
         try:
@@ -29,8 +39,10 @@ class Voice:
         if self.model is None:
             vosk.SetLogLevel(-1)
             self.model = vosk.Model(str(MODEL_DIRECTORY))
+        if stop.is_set():
+            return None
 
-        audio: queue.Queue[bytes] = queue.Queue(maxsize=32)
+        audio: queue.Queue[bytes] = queue.Queue(maxsize=24)
 
         def capture(indata, _frames, _timing, _status):
             try:
@@ -41,21 +53,32 @@ class Voice:
         try:
             sample_rate = int(sounddevice.query_devices(kind="input")["default_samplerate"])
             recognizer = vosk.KaldiRecognizer(self.model, sample_rate)
+            deadline = None
             with sounddevice.RawInputStream(
                 samplerate=sample_rate, channels=1, dtype="int16",
-                blocksize=4000, callback=capture,
+                blocksize=2048, callback=capture,
             ):
-                deadline = time.monotonic() + 7
-                while (remaining := deadline - time.monotonic()) > 0:
+                while not stop.is_set():
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return json.loads(recognizer.FinalResult()).get("text", "").strip()
                     try:
-                        chunk = audio.get(timeout=remaining)
+                        chunk = audio.get(timeout=.1)
                     except queue.Empty:
-                        break
-                    if recognizer.AcceptWaveform(chunk):
-                        text = json.loads(recognizer.Result()).get("text", "").strip()
+                        continue
+                    if not recognizer.AcceptWaveform(chunk):
+                        continue
+                    text = json.loads(recognizer.Result()).get("text", "").strip()
+                    if deadline is not None:
                         if text:
                             return text
-                return json.loads(recognizer.FinalResult()).get("text", "").strip()
+                        continue
+                    command = wake_command(text)
+                    if command is not None:
+                        on_wake()
+                        if command:
+                            return command
+                        deadline = time.monotonic() + 7
+            return None
         except (sounddevice.PortAudioError, OSError, ValueError):
             raise AssistantError("No pude abrir el micrófono. Revisa el micrófono y sus permisos en Windows.") from None
 
