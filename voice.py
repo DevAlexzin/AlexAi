@@ -4,6 +4,8 @@ import json
 import queue
 import re
 import time
+from array import array
+from math import sqrt
 from pathlib import Path
 from threading import Event
 
@@ -27,7 +29,7 @@ class Voice:
         self.model = None
         self.speaker = None
 
-    def wait_for_command(self, stop: Event, on_wake) -> str | None:
+    def wait_for_command(self, stop: Event, on_wake, on_level, *, direct: bool = False) -> str | None:
         if not (MODEL_DIRECTORY / "am" / "final.mdl").is_file():
             raise AssistantError("Ejecuta Instalar.cmd para descargar el modelo de voz en español.")
         try:
@@ -64,7 +66,12 @@ class Voice:
                     try:
                         chunk = audio.get(timeout=.1)
                     except queue.Empty:
+                        on_level(0.0)
                         continue
+                    samples = array("h", chunk)[::4]
+                    if samples:
+                        rms = sqrt(sum(sample * sample for sample in samples) / len(samples))
+                        on_level(min(1.0, rms / 3600))
                     if not recognizer.AcceptWaveform(chunk):
                         continue
                     text = json.loads(recognizer.Result()).get("text", "").strip()
@@ -78,6 +85,8 @@ class Voice:
                         if command:
                             return command
                         deadline = time.monotonic() + 7
+                    elif direct and text:
+                        return text
             return None
         except (sounddevice.PortAudioError, OSError, ValueError):
             raise AssistantError("No pude abrir el micrófono. Revisa el micrófono y sus permisos en Windows.") from None

@@ -39,7 +39,7 @@ COMMAND_PATTERNS = {
     "volume_down": rf"(?:baja|bajar|reduce|reducir) (?:el )?volumen(?: (?:de )?{TV})?",
     "mute": rf"(?:silencia|silenciar) {TV}",
     "unmute": rf"(?:activa|activar) (?:el )?sonido(?: (?:de )?{TV})?",
-    "time": r"(?:que hora es|dime la hora|la hora)",
+    "time": r"(?:(?:dime |dime tu |me dices |me puedes decir |puedes decirme )?que hora es|dime la hora|la hora)",
     "cancel_timer": r"(?:cancela|cancelar) (?:el )?(?:temporizador|apagado)(?: de la tele)?",
     "help": r"(?:ayuda|que puedes hacer|comandos)",
 }

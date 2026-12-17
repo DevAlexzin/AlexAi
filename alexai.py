@@ -1,7 +1,6 @@
 """Ventana de AlexAi para Windows."""
 
 import json
-import math
 import os
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
@@ -10,25 +9,29 @@ from threading import Event
 from tkinter import font, ttk
 
 from assistant import AssistantError, HomeAssistant, time_reply, understand
-from intelligence import Intelligence
+from intelligence import Intelligence, OrbitX
+from orb import Orb
 from voice import Voice
 
 
 CONFIG_FILE = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".config") / "AlexAi" / "config.json"
 CREDENTIAL_SERVICE = "AlexAi Home Assistant"
-AI_CREDENTIAL_SERVICE = "AlexAi OpenAI"
 AI_CREDENTIAL_ACCOUNT = "api-key"
-BACKGROUND = "#0e1522"
-SURFACE = "#172338"
-TEXT = "#f5f8ff"
-MUTED = "#aebed5"
-ACCENT = "#8ef2d8"
+AI_CREDENTIALS = {
+    "OrbitX": ("AlexAi OrbitX", "ORBITX_API_KEY", OrbitX),
+    "OpenAI": ("AlexAi OpenAI", "OPENAI_API_KEY", Intelligence),
+}
+BACKGROUND = "#070e1d"
+SURFACE = "#101d32"
+TEXT = "#eef5ff"
+MUTED = "#9eafd0"
+ACCENT = "#9cd9ff"
 VOICE_STATES = {
-    "standby": ("Di «Hola, Alex»", "El micrófono está activo", "#567d9f", "#7ad8cb", 0.42),
-    "listening": ("Te escucho", "Haz tu pregunta o di una orden", "#50aad8", ACCENT, 1),
-    "thinking": ("Procesando…", "", "#698cfa", "#a496ff", 0.65),
-    "speaking": ("Respondiendo", "", "#54a7e5", ACCENT, 0.9),
-    "paused": ("Micrófono en pausa", "Puedes escribir abajo", "#465674", "#71839d", 0.18),
+    "standby": ("Di «Hola, Alex»", "Escucha en segundo plano"),
+    "listening": ("Te escucho", "Haz una pregunta o da una orden"),
+    "thinking": ("Procesando…", ""),
+    "speaking": ("Respondiendo", ""),
+    "paused": ("Micrófono en pausa", "Puedes escribir abajo"),
 }
 
 
@@ -43,59 +46,63 @@ class AlexAi:
         self.wake_future = None
         self.wake_stop = None
         self.dialog = None
+        self.direct_listening = False
         self.voice_state = "standby"
-        self.phase = 0.0
+        self.mic_level = 0.0
         self.timer_id = None
         self.settings = {}
         self.token = os.environ.get("ALEXAI_HA_TOKEN", "").strip()
         self.config_warning = ""
-        self.ai_key_from_environment = os.environ.get("OPENAI_API_KEY", "").strip()
-        self.ai_key_saved = False
-        self.intelligence = self.load_intelligence()
+        self.ai_clients = {}
+        self.saved_ai_keys = set()
+        self.environment_ai_keys = set()
+        self.load_ai_clients()
 
         root.title("AlexAi · Asistente de voz")
-        root.geometry("620x520")
-        root.minsize(460, 485)
+        root.geometry("520x620")
+        root.minsize(420, 555)
         root.configure(background=BACKGROUND)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.font_family = "Segoe UI" if os.name == "nt" else font.nametofont("TkDefaultFont").actual("family")
         self.setup_styles()
         self.read_settings()
 
-        container = ttk.Frame(root, padding=(24, 20))
+        container = ttk.Frame(root, padding=(24, 18))
         container.pack(fill="both", expand=True)
         header = ttk.Frame(container)
         header.pack(fill="x")
         ttk.Label(header, text="AlexAi", style="Title.TLabel").pack(side="left")
-        ttk.Button(header, text="Configurar televisor", command=self.configure_tv).pack(side="right")
-        ttk.Button(header, text="Configurar IA", command=self.configure_ai).pack(side="right", padx=8)
+        self.speak_enabled = tk.BooleanVar(value=True)
+        settings_button = ttk.Menubutton(header, text="Ajustes", cursor="hand2")
+        settings_button.pack(side="right")
+        settings_menu = tk.Menu(settings_button, tearoff=False, background=SURFACE, foreground=TEXT,
+                                activebackground="#254268", activeforeground=TEXT)
+        settings_menu.add_command(label="Conversación y voz", command=self.configure_ai)
+        settings_menu.add_command(label="Configurar televisor", command=self.configure_tv)
+        settings_menu.add_separator()
+        settings_menu.add_checkbutton(label="Responder en voz alta", variable=self.speak_enabled)
+        settings_button.configure(menu=settings_menu)
 
-        voice_panel = ttk.Frame(container, padding=(10, 10), style="Card.TFrame")
-        voice_panel.pack(fill="x", pady=(14, 10))
-        self.wave = tk.Canvas(voice_panel, height=75, background=SURFACE, highlightthickness=0)
-        self.wave.pack(fill="x")
-        self.wave_lines = [
-            self.wave.create_line(0, 0, 0, 0, width=3, smooth=True, capstyle="round")
-            for _ in range(2)
-        ]
+        voice_panel = ttk.Frame(container)
+        voice_panel.pack(fill="x", pady=(0, 18))
+        self.orb = Orb(voice_panel, BACKGROUND)
+        self.orb.pack(fill="x")
         self.voice_title = tk.StringVar()
         self.voice_detail = tk.StringVar()
-        ttk.Label(voice_panel, textvariable=self.voice_title, style="Voice.Card.TLabel").pack()
-        ttk.Label(voice_panel, textvariable=self.voice_detail, style="Muted.Card.TLabel").pack(pady=(4, 6))
-        self.microphone_button = ttk.Button(
-            voice_panel, text="Pausar micrófono", command=self.toggle_microphone,
-        )
-        self.microphone_button.pack()
+        ttk.Label(voice_panel, textvariable=self.voice_title, style="Voice.TLabel").pack()
+        ttk.Label(voice_panel, textvariable=self.voice_detail, style="Muted.TLabel").pack(pady=(4, 0))
 
         footer = ttk.Frame(container)
         footer.pack(side="bottom", fill="x")
-        self.speak_enabled = tk.BooleanVar(value=True)
-        ttk.Checkbutton(footer, text="Responder en voz alta", variable=self.speak_enabled).pack(side="left")
+        self.microphone_button = ttk.Button(
+            footer, text="Pausar micrófono", style="Utility.TButton", command=self.toggle_microphone,
+        )
+        self.microphone_button.pack(side="left")
         self.voice_source = tk.StringVar()
         ttk.Label(footer, textvariable=self.voice_source, style="Muted.TLabel").pack(side="right")
 
         text_row = ttk.Frame(container)
-        text_row.pack(side="bottom", fill="x", pady=(8, 8))
+        text_row.pack(side="bottom", fill="x", pady=(12, 8))
         ttk.Label(text_row, text="Escribir", style="Muted.TLabel").pack(side="left", padx=(0, 8))
         self.command_entry = ttk.Entry(text_row)
         self.command_entry.pack(side="left", expand=True, fill="x")
@@ -133,10 +140,13 @@ class AlexAi:
         self.response.pack(side="left", fill="both", expand=True)
         card.bind("<Configure>", lambda event: heard_label.configure(wraplength=max(100, event.width - 30)))
         self.status.trace_add("write", self.update_response)
-        self.status.set(self.config_warning or "Prueba «Hola, Alex, ¿qué hora es?»")
+        self.status.set(self.config_warning or "Prueba diciendo «Dime qué hora es».")
         self.update_voice_source()
         self.set_voice_state("standby")
-        self.animate_wave()
+        self.animate_orb()
+        for event in ("<FocusIn>", "<FocusOut>", "<Map>", "<Unmap>"):
+            self.root.bind(event, self.schedule_focus_update, add="+")
+        self.root.after_idle(self.update_focus)
         self.root.after_idle(self.start_wake)
 
     def setup_styles(self):
@@ -147,15 +157,20 @@ class AlexAi:
         family = self.font_family
         style.configure("TLabel", background=BACKGROUND, foreground=TEXT, font=(family, 11))
         style.configure("Muted.Card.TLabel", background=SURFACE, foreground=MUTED, font=(family, 10))
-        style.configure("Voice.Card.TLabel", background=SURFACE, foreground=TEXT, font=(family, 20, "bold"))
+        style.configure("Voice.TLabel", foreground=TEXT, font=(family, 24, "bold"))
         style.configure("Muted.TLabel", foreground=MUTED, font=(family, 10))
-        style.configure("Title.TLabel", font=(family, 25, "bold"))
-        style.configure("TButton", background=SURFACE, foreground=TEXT, padding=(10, 7), borderwidth=0,
+        style.configure("Title.TLabel", font=(family, 16, "bold"))
+        style.configure("TButton", background=SURFACE, foreground=TEXT, padding=(12, 7), borderwidth=0,
                         font=(family, 10))
         style.map("TButton", background=[("active", "#2c405a")], foreground=[("disabled", MUTED)])
+        style.configure("TMenubutton", background=SURFACE, foreground=TEXT, arrowcolor=MUTED,
+                        padding=(10, 6), borderwidth=0, font=(family, 10))
+        style.map("TMenubutton", background=[("active", "#254268")])
+        style.configure("Utility.TButton", background=BACKGROUND, foreground=MUTED, padding=(0, 4))
         style.configure("Accent.TButton", background=ACCENT, foreground=BACKGROUND, font=(family, 11, "bold"))
-        style.map("Accent.TButton", background=[("active", "#c5f4e9"), ("disabled", SURFACE)])
-        style.configure("TEntry", fieldbackground=SURFACE, foreground=TEXT, insertcolor=TEXT, padding=6)
+        style.map("Accent.TButton", background=[("active", "#c5eaff"), ("disabled", SURFACE)])
+        style.configure("TEntry", fieldbackground=SURFACE, foreground=TEXT, insertcolor=TEXT,
+                        bordercolor="#243959", lightcolor=SURFACE, darkcolor=SURFACE, padding=8)
         style.configure("TCheckbutton", background=BACKGROUND, foreground=MUTED, font=(family, 10))
         style.map("TCheckbutton", background=[("active", BACKGROUND)], foreground=[("active", TEXT)])
         style.configure("Response.Vertical.TScrollbar", background="#344861", troughcolor=SURFACE,
@@ -169,46 +184,50 @@ class AlexAi:
 
     def set_voice_state(self, state):
         self.voice_state = state
-        title, detail, *_ = VOICE_STATES[state]
+        title, detail = VOICE_STATES[state]
         self.voice_title.set(title)
         self.voice_detail.set(detail)
 
-    def animate_wave(self):
+    def animate_orb(self):
         if self.closing:
             return
-        _, _, base, highlight, amplitude = VOICE_STATES[self.voice_state]
-        length = min(self.wave.winfo_width() - 15, 310)
-        if length > 0:
-            left = (self.wave.winfo_width() - length) / 2
-            center = self.wave.winfo_height() / 2
-            for index, color in enumerate((base, highlight)):
-                points = []
-                for step in range(49):
-                    x = step / 48
-                    envelope = math.sin(math.pi * x) ** 1.5
-                    oscillation = math.sin(x * math.tau * (2 + index) - self.phase + index)
-                    y = center + (21 - index * 4) * amplitude * envelope * oscillation
-                    points.extend((left + x * length, y))
-                self.wave.coords(self.wave_lines[index], *points)
-                self.wave.itemconfigure(self.wave_lines[index], fill=color)
-        if self.voice_state != "paused":
-            self.phase = (self.phase + (0.22 if amplitude > 0.5 else 0.10)) % math.tau
-        self.root.after(45, self.animate_wave)
+        if self.root.state() != "iconic":
+            self.orb.draw(self.voice_state, self.mic_level)
+        self.root.after(32, self.animate_orb)
 
-    def load_intelligence(self):
-        key = self.ai_key_from_environment
-        if not key:
-            try:
-                import keyring
+    def schedule_focus_update(self, _event):
+        self.root.after_idle(self.update_focus)
 
-                key = keyring.get_password(AI_CREDENTIAL_SERVICE, AI_CREDENTIAL_ACCOUNT)
-                self.ai_key_saved = bool(key)
-            except Exception:
-                pass
-        return Intelligence(key) if key else None
+    def update_focus(self):
+        if self.closing:
+            return
+        focus = self.root.focus_get()
+        direct = (self.root.state() in ("normal", "zoomed") and focus is not None
+                  and focus.winfo_toplevel() is self.root and self.dialog is None)
+        if direct != self.direct_listening:
+            self.direct_listening = direct
+            self.stop_wake()
+            self.start_wake()
+
+    def load_ai_clients(self):
+        for provider, (service, variable, client) in AI_CREDENTIALS.items():
+            key = os.environ.get(variable, "").strip()
+            if key:
+                self.environment_ai_keys.add(provider)
+            else:
+                try:
+                    import keyring
+
+                    key = keyring.get_password(service, AI_CREDENTIAL_ACCOUNT)
+                    if key:
+                        self.saved_ai_keys.add(provider)
+                except Exception:
+                    pass
+            if key:
+                self.ai_clients[provider] = client(key)
 
     def update_voice_source(self):
-        self.voice_source.set("Voz generada por IA" if self.intelligence else "Voz de Windows")
+        self.voice_source.set("Voz generada por IA" if "OpenAI" in self.ai_clients else "Voz de Windows")
 
     def read_settings(self):
         try:
@@ -244,71 +263,134 @@ class AlexAi:
         def closed(event):
             if event.widget is dialog:
                 self.dialog = None
-                self.start_wake()
+                if not self.closing:
+                    self.root.focus_set()
+                    self.root.after_idle(self.update_focus)
+                    self.root.after_idle(self.start_wake)
 
         dialog.bind("<Destroy>", closed)
         dialog.grab_set()
         return dialog
 
     def configure_ai(self):
-        dialog = self.open_settings("Configurar IA")
+        dialog = self.open_settings("Conversación y voz")
         if dialog is None:
             return
         form = ttk.Frame(dialog, padding=20)
         form.pack(fill="both", expand=True)
+        provider = tk.StringVar(value="OrbitX")
+        provider_field = ttk.Combobox(form, values=tuple(AI_CREDENTIALS), state="readonly", textvariable=provider)
+        ttk.Label(form, text="Proveedor").pack(anchor="w")
+        provider_field.pack(fill="x", pady=(4, 10))
+        description = tk.StringVar()
         ttk.Label(
-            form, text="Añade una clave de OpenAI para conversar y oír una voz más natural. "
-            "AlexAi envía texto a OpenAI. Esta opción requiere Internet y se cobra por uso.",
-            wraplength=365, justify="left",
+            form, textvariable=description, wraplength=360, justify="left",
         ).pack(anchor="w")
-        ttk.Label(form, text="Clave API de OpenAI").pack(anchor="w", pady=(12, 3))
-        entry = ttk.Entry(form, width=45, show="*")
+        ttk.Label(form, text="Clave API").pack(anchor="w", pady=(12, 3))
+        entry = ttk.Entry(form, width=47, show="*")
         entry.pack(fill="x")
-        remember = tk.BooleanVar(value=self.ai_key_saved)
+        remember = tk.BooleanVar()
         save_option = ttk.Checkbutton(form, text="Guardar la clave en Windows", variable=remember)
         save_option.pack(anchor="w", pady=(9, 4))
         result = tk.StringVar()
-        ttk.Label(form, textvariable=result, wraplength=365, style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(form, textvariable=result, wraplength=360, style="Muted.TLabel").pack(anchor="w")
+
+        def update_provider(_event=None):
+            name = provider.get()
+            description.set(
+                "Envía tus preguntas a OrbitX para conversar. La prueba hace una consulta "
+                "real y puede descontar solis."
+                if name == "OrbitX" else
+                "Genera una voz natural y permite conversar cuando OrbitX está sin configurar. "
+                "OpenAI recibe texto y factura por uso."
+            )
+            env_key = name in self.environment_ai_keys
+            entry.configure(state="normal")
+            entry.delete(0, "end")
+            if env_key:
+                entry.configure(state="disabled")
+            elif name in self.ai_clients:
+                entry.insert(0, self.ai_clients[name].key)
+            remember.set(name in self.saved_ai_keys)
+            save_option.configure(state="disabled" if env_key else "normal")
+            save_button.configure(state="disabled" if env_key else "normal")
+            result.set(f"Usando la variable {AI_CREDENTIALS[name][1]}." if env_key else "")
 
         def save():
             if self.busy:
                 result.set("Espera a que termine la respuesta actual.")
                 return
+            name = provider.get()
+            service, _, client = AI_CREDENTIALS[name]
             key = entry.get().strip()
             save_key = bool(remember.get() and key)
             try:
-                if save_key or self.ai_key_saved:
+                if save_key or name in self.saved_ai_keys:
                     import keyring
 
                     if save_key:
-                        keyring.set_password(AI_CREDENTIAL_SERVICE, AI_CREDENTIAL_ACCOUNT, key)
-                    elif keyring.get_password(AI_CREDENTIAL_SERVICE, AI_CREDENTIAL_ACCOUNT) is not None:
-                        keyring.delete_password(AI_CREDENTIAL_SERVICE, AI_CREDENTIAL_ACCOUNT)
+                        keyring.set_password(service, AI_CREDENTIAL_ACCOUNT, key)
+                    elif keyring.get_password(service, AI_CREDENTIAL_ACCOUNT) is not None:
+                        keyring.delete_password(service, AI_CREDENTIAL_ACCOUNT)
             except Exception:
                 result.set("No pude actualizar la clave guardada en Windows. "
                            "Revisa el Administrador de credenciales.")
                 return
-            self.ai_key_saved = save_key
-            self.intelligence = Intelligence(key) if key else None
+            if save_key:
+                self.saved_ai_keys.add(name)
+            else:
+                self.saved_ai_keys.discard(name)
+            if key:
+                self.ai_clients[name] = client(key)
+            else:
+                self.ai_clients.pop(name, None)
             self.update_voice_source()
-            self.status.set("IA configurada. Prueba «Hola, Alex, recomiéndame una película»."
-                            if key else "IA desactivada. Sigue disponible la voz de Windows.")
+            self.status.set(f"{name} configurado. Prueba «Recomiéndame una película»."
+                            if key else f"Clave de {name} retirada.")
             dialog.destroy()
+
+        def test():
+            if self.busy:
+                result.set("Espera a que termine la respuesta actual.")
+                return
+            name = provider.get()
+            if name in self.environment_ai_keys:
+                key = self.ai_clients[name].key
+            else:
+                key = entry.get().strip()
+            if not key:
+                result.set("Introduce una clave para probar la conexión.")
+                return
+            client = AI_CREDENTIALS[name][2](key)
+            result.set(f"Probando {name}…")
+            provider_field.configure(state="disabled")
+            test_button.configure(state="disabled")
+
+            def enable_fields():
+                if dialog.winfo_exists():
+                    provider_field.configure(state="readonly")
+                    test_button.configure(state="normal")
+
+            def connected(answer):
+                result.set(f"{name} respondió correctamente." if answer.lower().strip(".") == "ok"
+                           else f"{name} devolvió una respuesta.")
+
+            self.run_task(
+                lambda: client.answer("Responde solo con la palabra OK."),
+                connected,
+                on_error=result.set, on_finished=enable_fields,
+            )
 
         buttons = ttk.Frame(form)
         buttons.pack(fill="x", pady=(10, 0))
         save_button = ttk.Button(buttons, text="Guardar", command=save, style="Accent.TButton")
         save_button.pack(side="left")
+        test_button = ttk.Button(buttons, text="Probar conexión", command=test)
+        test_button.pack(side="left", padx=8)
         ttk.Button(buttons, text="Cerrar", command=dialog.destroy).pack(side="right")
-        if self.ai_key_from_environment:
-            result.set("AlexAi usa la variable OPENAI_API_KEY. Puedes cambiarla en Windows y reabrir AlexAi.")
-            entry.configure(state="disabled")
-            save_option.configure(state="disabled")
-            save_button.configure(state="disabled")
-        else:
-            if self.intelligence:
-                entry.insert(0, self.intelligence.key)
-            entry.focus_set()
+        provider_field.bind("<<ComboboxSelected>>", update_provider)
+        update_provider()
+        entry.focus_set()
 
     def configure_tv(self):
         dialog = self.open_settings("Configurar televisor")
@@ -390,6 +472,7 @@ class AlexAi:
     def stop_wake(self):
         if self.wake_stop is not None:
             self.wake_stop.set()
+        self.mic_level = 0.0
 
     def start_wake(self):
         if self.closing or self.busy:
@@ -402,8 +485,15 @@ class AlexAi:
         stop = Event()
         activated = Event()
         self.wake_stop = stop
-        self.set_voice_state("standby")
-        future = self.worker.submit(self.voice.wait_for_command, stop, activated.set)
+        self.set_voice_state("listening" if self.direct_listening else "standby")
+
+        def on_level(level):
+            if not stop.is_set():
+                self.mic_level = level
+
+        future = self.worker.submit(
+            self.voice.wait_for_command, stop, activated.set, on_level, direct=self.direct_listening,
+        )
         self.wake_future = future
 
         def poll():
@@ -417,6 +507,7 @@ class AlexAi:
                 return
             self.wake_future = None
             self.wake_stop = None
+            self.mic_level = 0.0
             if not stop.is_set():
                 try:
                     command = future.result()
@@ -485,7 +576,7 @@ class AlexAi:
     def respond(self, text, use_cloud_voice=True):
         self.status.set(text)
         if self.speak_enabled.get():
-            intelligence = self.intelligence if use_cloud_voice else None
+            intelligence = self.ai_clients.get("OpenAI") if use_cloud_voice else None
             self.run_task(
                 lambda: self.speak(text, intelligence), self.voice_source.set,
                 on_error=self.voice_source.set, state="speaking",
@@ -517,21 +608,22 @@ class AlexAi:
     def handle(self, text):
         if not text:
             self.heard.set("")
-            self.respond("No escuché tu pregunta. Di «Hola, Alex» e inténtalo otra vez.")
+            self.respond("No escuché tu pregunta. Intenta decirla otra vez." if self.direct_listening
+                         else "No escuché tu pregunta. Di «Hola, Alex» e inténtalo otra vez.")
             return
         self.heard.set(text)
         try:
             command = understand(text)
             if command is None:
-                if self.intelligence:
-                    intelligence = self.intelligence
+                intelligence = self.ai_clients.get("OrbitX") or self.ai_clients.get("OpenAI")
+                if intelligence:
                     self.status.set("Pensando tu respuesta…")
                     self.run_task(
                         lambda: intelligence.answer(text), self.respond,
                         on_error=lambda message: self.respond(message, use_cloud_voice=False),
                     )
                 else:
-                    self.respond("Abre Configurar IA para conversar. Puedes probar «¿Qué hora es?» ahora.")
+                    self.respond("Para conversar, abre Ajustes, Conversación y voz, y añade tu clave de OrbitX.")
             elif command.action == "time":
                 self.respond(time_reply())
             elif command.action == "help":

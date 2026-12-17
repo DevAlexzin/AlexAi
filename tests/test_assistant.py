@@ -10,6 +10,8 @@ class UnderstandTest(unittest.TestCase):
     def test_spanish_commands(self):
         examples = {
             "¿Qué hora es?": Command("time"),
+            "Dime qué hora es": Command("time"),
+            "Me puedes decir qué hora es": Command("time"),
             "Hola, Princess, prende mi JVC": Command("turn_on"),
             "sube el volumen de la tele por favor": Command("volume_up"),
             "activa el sonido": Command("unmute"),

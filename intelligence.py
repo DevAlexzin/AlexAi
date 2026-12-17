@@ -7,6 +7,50 @@ from urllib.request import Request, build_opener
 from assistant import AssistantError, NoRedirects
 
 
+class OrbitX:
+    def __init__(self, key: str):
+        self.key = key
+        self.opener = build_opener(NoRedirects())
+
+    def answer(self, text: str) -> str:
+        request = Request(
+            "https://api.orbitxspace.com/ai",
+            data=json.dumps({
+                "prompt": text,
+                "system": (
+                    "Eres AlexAi, un asistente de voz. Responde en español claro y breve, "
+                    "sin formato Markdown. Las órdenes para controlar la TV se procesan localmente. "
+                    "Nunca afirmes haber ejecutado acciones en un dispositivo."
+                ),
+            }).encode("utf-8"),
+            headers={"apikey": self.key, "Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                payload = json.load(response)
+        except HTTPError as error:
+            if error.code == 404:
+                raise AssistantError("El chat de OrbitX no está disponible (HTTP 404).") from None
+            if error.code in (401, 403):
+                raise AssistantError("OrbitX rechazó la clave. Revísala en Ajustes.") from None
+            if error.code in (402, 429):
+                raise AssistantError("OrbitX alcanzó un límite. Revisa tus solis y vuelve a intentar.") from None
+            raise AssistantError(f"OrbitX devolvió un error (HTTP {error.code}).") from None
+        except (URLError, TimeoutError, OSError):
+            raise AssistantError("No pude conectar con OrbitX. Revisa Internet.") from None
+        except ValueError:
+            raise AssistantError("OrbitX devolvió una respuesta que no pude leer.") from None
+
+        if not isinstance(payload, dict) or payload.get("status") is not True:
+            raise AssistantError("OrbitX rechazó la consulta. Revisa la clave y el saldo de solis.")
+        result = payload.get("result")
+        if isinstance(result, dict):
+            result = result.get("result")
+        if not isinstance(result, str) or not result.strip():
+            raise AssistantError("OrbitX devolvió una respuesta vacía.")
+        return result.strip()
+
+
 class Intelligence:
     def __init__(self, key: str):
         self.key = key
